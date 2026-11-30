@@ -50,7 +50,7 @@ env:
 jobs:
   CreateTestApp:
     needs: [ ]
-    runs-on: [ self-hosted ]
+    runs-on: [ self-hosted, Windows ]
     steps:
       - name: Dump Workflow Information
         uses: ARQUICONSULT-ES/AL-Go-Actions/DumpWorkflowInfo@v6.3
