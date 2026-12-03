@@ -1,0 +1,169 @@
+# ARQ Reviewer: automated safety review of pull requests.
+#
+# The reviewer blocks a pull request only when it finds malicious functionality,
+# table changes that cause data loss, or deletion of historical documents.
+# It is not a full code review.
+#
+# Security model (do not weaken without understanding it):
+#   - pull_request_target: this file always runs from the base branch, so a
+#     pull request cannot change its own reviewer.
+#   - The pull request code is checked out as data only. Nothing from it is
+#     ever built or executed.
+#   - Claude can only read files. It has no shell, no network and no GitHub
+#     token. It returns a JSON verdict and a later step publishes the review.
+#   - The prompt and the schema live on the runner (/opt/arq-reviewer), out of
+#     reach of the pull request.
+#   - Any error ends in a failed check and no approval.
+
+name: ARQ Reviewer
+
+on:
+  pull_request_target:
+    types: [opened, synchronize, reopened, ready_for_review]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: arq-reviewer-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  review:
+    name: AL safety review
+    if: ${{ !github.event.pull_request.draft }}
+    runs-on: [self-hosted, linux, arq-reviewer]
+    timeout-minutes: 20
+    env:
+      REVIEWER_HOME: /opt/arq-reviewer
+      # Pinned model. Change it with the ARQ_REVIEWER_MODEL variable, not here.
+      REVIEWER_MODEL: ${{ vars.ARQ_REVIEWER_MODEL || 'claude-opus-5' }}
+      PR_NUMBER: ${{ github.event.pull_request.number }}
+      BASE_SHA: ${{ github.event.pull_request.base.sha }}
+      HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+
+    steps:
+      - name: Clean workspace
+        run: rm -rf pr pr.diff out.json verdict.json body.md
+
+      - name: Check out pull request (data only)
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+          path: pr
+
+      - name: Prepare diff and neutralise the checkout
+        run: |
+          # Translation files are excluded: they are large and carry no logic.
+          git -C pr diff --no-ext-diff --no-textconv "$BASE_SHA...$HEAD_SHA" \
+            -- . ':(exclude)*.xlf' > pr.diff
+
+          # Symlinks could point the reviewer at files outside the checkout.
+          find pr -path pr/.git -prune -o -type l -exec rm -f {} +
+
+          # Agent configuration shipped in the pull request must never be loaded.
+          find pr -path pr/.git -prune -o \
+            \( -name .claude -o -name CLAUDE.md -o -name CLAUDE.local.md \
+               -o -name AGENTS.md -o -name .mcp.json \) \
+            -prune -exec rm -rf {} +
+
+      # Claude CLI uses the session of the runner user on the server.
+      # No Claude credential is stored in GitHub.
+      # --restricted confines the file tools to this workspace, so the reviewer
+      # cannot read anything else the runner user has access to. Do not remove it.
+      - name: Review with Claude
+        run: |
+          if [ ! -s pr.diff ]; then
+            echo '{"verdict":"approve","summary":"No reviewable changes: the pull request only touches translation files.","findings":[]}' > verdict.json
+            exit 0
+          fi
+
+          claude -p "$(cat "$REVIEWER_HOME/prompt.md")" \
+            --model "$REVIEWER_MODEL" \
+            --effort high \
+            --restricted \
+            --tools "Read,Grep,Glob" \
+            --allowedTools "Read,Grep,Glob" \
+            --strict-mcp-config \
+            --output-format json \
+            --json-schema "$(cat "$REVIEWER_HOME/verdict.schema.json")" \
+            < /dev/null > out.json
+
+          jq -e '.is_error != true' out.json > /dev/null
+
+          # Structured output when the CLI provides it; otherwise the JSON
+          # object found in the text result.
+          jq '.structured_output
+              // (.result | capture("(?<json>\\{[\\s\\S]*\\})").json | fromjson)' \
+            out.json > verdict.json
+
+      - name: Validate verdict
+        run: |
+          jq -e '
+            (.summary | type == "string") and
+            (.findings | type == "array") and
+            (
+              (.verdict == "approve" and (.findings | length) == 0) or
+              (.verdict == "reject" and (.findings | length) > 0) or
+              (.verdict == "needs_human")
+            )' verdict.json > /dev/null
+
+      - name: Build review body
+        run: |
+          jq -r '
+            def safe: gsub("@"; "@​");
+            {
+              approve: "No blocking issues found",
+              reject: "Changes requested",
+              needs_human: "Human review required"
+            }[.verdict] as $title
+            | "## ARQ Reviewer: \($title)\n\n\(.summary | safe)\n\n"
+              + (if (.findings | length) > 0 then
+                   "### Findings\n\n"
+                   + ([.findings[]
+                       | "- **\(.category)** in `\(.file):\(.line)`: \(.explanation | safe)"]
+                      | join("\n"))
+                   + "\n\n"
+                 else "" end)
+              + "---\n"
+              + "_Scope: malicious functionality, table changes that cause data loss "
+              + "and deletion of historical documents. This is not a full code review._"
+          ' verdict.json > body.md
+
+      # The GitHub token is created only now, after Claude has finished.
+      - name: Get ARQ Reviewer token
+        id: app
+        uses: actions/create-github-app-token@v2
+        with:
+          app-id: ${{ vars.ARQ_REVIEWER_APP_ID }}
+          private-key: ${{ secrets.ARQ_REVIEWER_APP_KEY }}
+
+      - name: Publish review
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+          REPO: ${{ github.repository }}
+        run: |
+          verdict="$(jq -r '.verdict' verdict.json)"
+          case "$verdict" in
+            approve)     event=APPROVE ;;
+            reject)      event=REQUEST_CHANGES ;;
+            needs_human) event=COMMENT ;;
+            *) echo "Unexpected verdict: $verdict" >&2; exit 1 ;;
+          esac
+
+          # The review is tied to the exact commit that was reviewed.
+          gh api --method POST "repos/$REPO/pulls/$PR_NUMBER/reviews" \
+            -f commit_id="$HEAD_SHA" \
+            -f event="$event" \
+            -F body=@body.md > /dev/null
+
+          if [ "$verdict" != "approve" ]; then
+            echo "ARQ Reviewer did not approve this pull request ($verdict)." >&2
+            exit 1
+          fi
