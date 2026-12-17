@@ -4,6 +4,9 @@
 # table changes that cause data loss, or deletion of historical documents.
 # It is not a full code review.
 #
+# It also blocks a pull request when the major.minor of an app.json differs from
+# repoVersion in the AL-Go settings. That check is a plain script, not the model.
+#
 # Security model (do not weaken without understanding it):
 #   - pull_request_target: this file always runs from the base branch, so a
 #     pull request cannot change its own reviewer.
@@ -48,7 +51,7 @@ jobs:
 
     steps:
       - name: Clean workspace
-        run: rm -rf pr pr.diff out.json verdict.json body.md
+        run: rm -rf pr pr.diff out.json verdict.json verdict.tmp body.md version-findings.jsonl version-findings.json
 
       - name: Check out pull request (data only)
         uses: actions/checkout@v4
@@ -72,6 +75,107 @@ jobs:
             \( -name .claude -o -name CLAUDE.md -o -name CLAUDE.local.md \
                -o -name AGENTS.md -o -name .mcp.json \) \
             -prune -exec rm -rf {} +
+
+      # AL-Go names the build artifacts and the release package after repoVersion
+      # and versions the app after app.json. When their major.minor differ, a
+      # release ships a package that says one version with an app that says
+      # another. The files are only parsed as JSON: nothing from them is executed.
+      - name: Check app.json against repoVersion
+        run: |
+          set -u
+          root="$(realpath pr)"
+          : > version-findings.jsonl
+
+          # PowerShell writes these files with a BOM, which jq does not accept.
+          read_json() { sed '1s/^\xEF\xBB\xBF//' "$1" 2>/dev/null | jq -c 'objects' 2>/dev/null; }
+
+          # Paths and versions come from the pull request: only plain characters
+          # reach the review body.
+          plain() { printf '%s' "$1" | tr -c 'A-Za-z0-9 ._/-' '?'; }
+
+          line_of() { grep -n -m1 -- "\"$1\"" "$2" 2>/dev/null | cut -d: -f1; }
+
+          add_finding() {
+            local line="$2"
+            [[ "$line" =~ ^[0-9]+$ ]] || line=1
+            jq -cn --arg file "$(plain "$1")" --argjson line "$line" --arg explanation "$3" \
+              '{category: "version-mismatch", file: $file, line: $line, explanation: $explanation}' \
+              >> version-findings.jsonl
+          }
+
+          # Prints the major.minor of a dotted version, or nothing if it is not one.
+          major_minor() {
+            if [[ "$1" =~ ^([0-9]{1,9})\.([0-9]{1,9})(\.[0-9]{1,9}){0,2}$ ]]; then
+              echo "$((10#${BASH_REMATCH[1]})).$((10#${BASH_REMATCH[2]}))"
+            fi
+          }
+
+          repo_settings="$(read_json pr/.github/AL-Go-Settings.json || true)"
+          [ -n "$repo_settings" ] || repo_settings='{}'
+
+          # One AL-Go project per .AL-Go/settings.json.
+          while IFS= read -r -d '' settings_file; do
+            project="$(dirname "$(dirname "$settings_file")")"
+            settings_rel="${settings_file#pr/}"
+
+            settings="$(read_json "$settings_file" || true)"
+            if [ -z "$settings" ]; then
+              add_finding "$settings_rel" 1 "This AL-Go settings file is not valid JSON, so repoVersion cannot be compared with the app.json version."
+              continue
+            fi
+
+            # Same precedence as AL-Go: project settings, repository settings, default.
+            if [ "$(jq 'has("repoVersion")' <<<"$settings")" = "true" ]; then
+              version_file="$settings_rel"
+              repo_version="$(jq -r '.repoVersion | tostring' <<<"$settings")"
+            elif [ "$(jq 'has("repoVersion")' <<<"$repo_settings")" = "true" ]; then
+              version_file=".github/AL-Go-Settings.json"
+              repo_version="$(jq -r '.repoVersion | tostring' <<<"$repo_settings")"
+            else
+              version_file="$settings_rel"
+              repo_version="1.0"
+            fi
+
+            repo_mm="$(major_minor "$repo_version")"
+            if [ -z "$repo_mm" ]; then
+              add_finding "$version_file" "$(line_of repoVersion "pr/$version_file")" "repoVersion is not a major.minor version, so it cannot be compared with the app.json version."
+              continue
+            fi
+
+            # The app folders of the project. Without appFolders, AL-Go takes every
+            # folder that has an app.json.
+            app_files=()
+            mapfile -t folders < <(jq -r '(.appFolders // []) | arrays | .[] | strings' <<<"$settings" | tr '\\' '/')
+            if [ "${#folders[@]}" -gt 0 ]; then
+              for folder in "${folders[@]}"; do
+                # compgen only expands wildcards; it runs nothing from the pattern.
+                while IFS= read -r dir; do
+                  app_files+=("$dir/app.json")
+                done < <(compgen -G "$project/$folder" || true)
+              done
+            else
+              while IFS= read -r -d '' file; do
+                app_files+=("$file")
+              done < <(find "$project" \( -name .git -o -name .alpackages \) -prune -o -type f -name app.json -print0)
+            fi
+
+            for app_json in "${app_files[@]}"; do
+              # An app folder may point outside the project, never outside the checkout.
+              real="$(realpath -e "$app_json" 2>/dev/null || true)"
+              case "$real" in "$root"/*) ;; *) continue ;; esac
+              rel="${real#"$root"/}"
+
+              version="$(read_json "$real" | jq -r '.version // "" | tostring' 2>/dev/null || true)"
+              app_mm="$(major_minor "$version")"
+              if [ -z "$app_mm" ]; then
+                add_finding "$rel" "$(line_of version "$real")" "The version of this app.json could not be read, so it cannot be compared with repoVersion ($repo_mm)."
+              elif [ "$app_mm" != "$repo_mm" ]; then
+                add_finding "$rel" "$(line_of version "$real")" "app.json is at version $(plain "$version") but repoVersion in $(plain "$version_file") is $(plain "$repo_version"). Their major and minor must match: AL-Go names the release package after repoVersion and versions the app after app.json. Set both to the higher of the two."
+              fi
+            done
+          done < <(find pr -path pr/.git -prune -o -type f -path '*/.AL-Go/settings.json' -print0)
+
+          echo "Version findings: $(wc -l < version-findings.jsonl)"
 
       # Claude CLI uses the session of the runner user on the server.
       # No Claude credential is stored in GitHub.
@@ -103,6 +207,19 @@ jobs:
               // (.result | capture("(?<json>\\{[\\s\\S]*\\})").json | fromjson)' \
             out.json > verdict.json
 
+      # A version mismatch rejects the pull request whatever the model said.
+      - name: Add version findings to the verdict
+        run: |
+          jq -s '.[0:20]' version-findings.jsonl > version-findings.json
+          if [ "$(jq 'length' version-findings.json)" -gt 0 ]; then
+            jq --slurpfile extra version-findings.json '
+              .summary = "The app.json version and repoVersion do not match. Safety review: " + .summary
+              | .verdict = "reject"
+              | .findings += $extra[0]
+            ' verdict.json > verdict.tmp
+            mv verdict.tmp verdict.json
+          fi
+
       - name: Validate verdict
         run: |
           jq -e '
@@ -132,8 +249,9 @@ jobs:
                    + "\n\n"
                  else "" end)
               + "---\n"
-              + "_Scope: malicious functionality, table changes that cause data loss "
-              + "and deletion of historical documents. This is not a full code review._"
+              + "_Scope: malicious functionality, table changes that cause data loss, "
+              + "deletion of historical documents and an app.json version that differs "
+              + "from repoVersion. This is not a full code review._"
           ' verdict.json > body.md
 
       # The GitHub token is created only now, after Claude has finished.
